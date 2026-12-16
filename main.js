@@ -3,6 +3,7 @@ const { app, BrowserWindow, protocol, net, ipcMain, screen, session, Menu, utili
 const path = require('path');
 const { pathToFileURL } = require('url');
 const fs = require('fs');
+const crypto = require('crypto');
 
 protocol.registerSchemesAsPrivileged([{ scheme: 'bp', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true } }]);
 
@@ -26,7 +27,63 @@ function logLine(msg) {
 
 // Windows 7/8 build runs on Electron 22 (no protocol.handle)
 const LEGACY = parseInt(process.versions.electron, 10) < 25;
+// ---------- hymn fixes without a new release (silent) ----------
+// renderer/data/content.json = {dataVersion, minApp, files:{name:sha256}}. The app checks the same file on GitHub (on start + every 3 h);
+// a newer dataVersion is downloaded (hash checked) into userData/content and used the NEXT time the app opens. No message — the hymns are fixed, nothing is added.
+const CONTENT_RAW = process.env.TR_CONTENT_URL || 'https://raw.githubusercontent.com/tarnematrohiya/tarnemat-rohiya/main/renderer/data/';
+const CONTENT_FILES = ['hymns.js'];
+const CONTENT_DIR = () => path.join(app.getPath('userData'), 'content');
+function readJSON(f) { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch (e) { return null; } }
+function appAtLeast(min) {
+  if (!min) return true;
+  const a = app.getVersion().split('.').map(Number), m = String(min).split('.').map(Number);
+  for (let i = 0; i < 3; i++) if ((a[i] || 0) !== (m[i] || 0)) return (a[i] || 0) > (m[i] || 0);
+  return true;
+}
+function bundledContent() { return readJSON(path.join(RENDERER, 'data', 'content.json')) || { dataVersion: 0 }; }
+let DL = undefined;   // decided once per run, so one session never mixes old and new data
+function downloadedContent() {
+  if (DL !== undefined) return DL;
+  const c = readJSON(path.join(CONTENT_DIR(), 'content.json'));
+  DL = c && c.dataVersion > (bundledContent().dataVersion || 0) && appAtLeast(c.minApp) && CONTENT_FILES.every(f => fs.existsSync(path.join(CONTENT_DIR(), f))) ? c : null;
+  return DL;
+}
+function activeContent() { return downloadedContent() || bundledContent(); }
+function getBuffer(url) {   // electron net.request works on Electron 22 and 33
+  return new Promise((resolve, reject) => {
+    const rq = net.request({ url, redirect: 'follow' });
+    rq.on('response', res => {
+      if (res.statusCode !== 200) { reject(new Error('HTTP ' + res.statusCode)); res.on('data', () => {}); return; }
+      const parts = []; res.on('data', d => parts.push(d)); res.on('end', () => resolve(Buffer.concat(parts))); res.on('error', reject);
+    });
+    rq.on('error', reject); rq.end();
+  });
+}
+let contentBusy = false, contentGot = 0;
+async function checkContent() {
+  if (contentBusy) return; contentBusy = true;
+  try {
+    const remote = JSON.parse((await getBuffer(CONTENT_RAW + 'content.json?t=' + Date.now())).toString('utf8'));
+    const cur = Math.max(activeContent().dataVersion || 0, contentGot);
+    if (!(remote.dataVersion > cur) || !appAtLeast(remote.minApp)) return;
+    const dir = CONTENT_DIR(), tmp = dir + '-new';
+    fs.rmSync(tmp, { recursive: true, force: true }); fs.mkdirSync(tmp, { recursive: true });
+    for (const f of CONTENT_FILES) {
+      const buf = await getBuffer(CONTENT_RAW + f + '?v=' + remote.dataVersion);
+      const h = crypto.createHash('sha256').update(buf).digest('hex');
+      if (!remote.files || remote.files[f] !== h) throw new Error('hash mismatch ' + f);
+      fs.writeFileSync(path.join(tmp, f), buf);
+    }
+    fs.writeFileSync(path.join(tmp, 'content.json'), JSON.stringify(remote));
+    fs.rmSync(dir, { recursive: true, force: true }); fs.renameSync(tmp, dir);
+    contentGot = remote.dataVersion;
+    logLine('CONTENT downloaded ' + remote.dataVersion + ' (used from the next start)');
+  } catch (e) { logLine('CONTENT ' + e.message); }
+  finally { contentBusy = false; }
+}
+
 function resolveFile(u) {
+  if (u.host !== 'models' && decodeURIComponent(u.pathname) === '/data/hymns.js' && downloadedContent()) return path.join(CONTENT_DIR(), 'hymns.js');
   const root = u.host === 'models' ? MODELS : RENDERER;
   const file = path.normalize(path.join(root, decodeURIComponent(u.pathname)));
   return file.startsWith(root) ? file : null;
@@ -91,6 +148,7 @@ function openOutput(userAsked) {
   output.once('ready-to-show', () => { placeOutput(); output.show(); if (control) control.focus(); });
   output.webContents.on('did-finish-load', () => { if (lastStyle) output.webContents.send('style', lastStyle); output.webContents.send('slide', lastSlide); });
   output.on('closed', () => { output = null; sendStatus(); });
+  output.on('resize', () => { clearTimeout(output._rs); output._rs = setTimeout(sendStatus, 150); });
   sendStatus();
 }
 
@@ -111,8 +169,17 @@ function sendStatus() {
   control.webContents.send('status', {
     outputOpen: !!(output && !output.isDestroyed()),
     projector: !!externalDisplay(),
-    displays: screen.getAllDisplays().length
+    displays: screen.getAllDisplays().length,
+    size: outSize()
   });
+}
+// the real size of the show screen (so the previews wrap lines exactly like it): the open show window, else the projector, else none
+function outSize() {
+  try {
+    if (output && !output.isDestroyed()) { const [w, h] = output.getContentSize(); if (w > 100 && h > 100) return [w, h]; }
+    const ext = externalDisplay(); if (ext) return [ext.size.width, ext.size.height];
+  } catch (e) {}
+  return null;
 }
 
 // ---------- automatic updates (Windows): new versions come from GitHub Releases ----------
@@ -147,6 +214,7 @@ app.whenReady().then(() => {
   } else Menu.setApplicationMenu(null);
   createControl();
   startUpdates();
+  if (app.isPackaged || process.env.TR_CONTENT_TEST) { setTimeout(checkContent, 15000); setInterval(checkContent, 3 * 60 * 60 * 1000); }
   screen.on('display-added', () => { if (output && !output.isDestroyed()) placeOutput(); else openOutput(false); });
   screen.on('display-removed', () => { placeOutput(); });
   screen.on('display-metrics-changed', () => placeOutput());
@@ -158,7 +226,7 @@ ipcMain.on('style', (e, s) => { lastStyle = s; if (output && !output.isDestroyed
 ipcMain.on('open-output', () => openOutput(true));
 ipcMain.on('output-fullscreen', () => { if (output && !output.isDestroyed()) output.setFullScreen(!output.isFullScreen()); });
 ipcMain.on('key', (e, k) => { if (control && !control.isDestroyed()) control.webContents.send('key', k); });
-ipcMain.handle('status', () => ({ outputOpen: !!(output && !output.isDestroyed()), projector: !!externalDisplay() }));
+ipcMain.handle('status', () => ({ outputOpen: !!(output && !output.isDestroyed()), projector: !!externalDisplay(), size: outSize() }));
 
 // ---------- real-time offline speech recognition (Vosk, utility process) ----------
 const VOSK_DIR = app.isPackaged ? path.join(process.resourcesPath, 'vosk') : path.join(__dirname, 'vosk');

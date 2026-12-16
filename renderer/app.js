@@ -41,11 +41,35 @@ function paint(el, s) {
   if (!s) { el.innerHTML = ''; return; }
   if (s.end) { el.classList.add('th-b'); el.innerHTML = el.id === 'cueScr' ? '<div class="endlab">آخر الترنيمة — الشاشة هتبقى سودا</div>' : ''; return; }
   el.classList.add('th-' + s.theme);
+  if (el.classList.contains('screen')) { el.innerHTML = miniHTML(s); miniFit(el); return; }   // the projector in small
   el.innerHTML = (s.num ? `<span class="vn">${s.num}</span>` : '') + `<div class="tx">${s.html}</div>` + (s.fin ? '<span class="fin">Finish</span>' : '');
-  if (el.classList.contains('screen')) {          // preview screens: shrink long text to fit
-    el.style.fontSize = ''; const base = parseFloat(getComputedStyle(el).fontSize); let k = 1;
-    while (k > 0.45 && el.scrollHeight > el.clientHeight + 2) { k -= 0.05; el.style.fontSize = (base * k) + 'px'; }
+  if (el.classList.contains('screen')) {          // preview screens = the projector in small: shrink the text until it fits (hymn lines never wrap)
+    el.style.fontSize = ''; const base = parseFloat(getComputedStyle(el).fontSize), tx = el.querySelector('.tx'); let k = 1;
+    const over = () => el.scrollHeight > el.clientHeight + 2 || (tx && tx.scrollWidth > el.clientWidth - 16);
+    while (k > 0.3 && over()) { k -= 0.04; el.style.fontSize = (base * k) + 'px'; }
   }
+}
+
+// the show screen's real size (from the app; 1280x720 until it's known)
+let PROJ = [1280, 720];
+function setProj(sz) {
+  const p = sz && sz[0] > 100 && sz[1] > 100 ? sz : [1280, 720]; if (p[0] === PROJ[0] && p[1] === PROJ[1]) return; PROJ = p;
+  const r = document.documentElement.style; r.setProperty('--pw', p[0]); r.setProperty('--ph', p[1]); r.setProperty('--ar', p[0] + '/' + p[1]);
+  setTimeout(() => { fitSlides(); ['liveScr', 'cueScr'].forEach(id => miniFit($(id))); }, 30);
+}
+// a preview = a copy of the show screen (output.html CSS + its fit()), scaled to the box: what the people see, in small
+const miniHTML = s => `<div class="mini"><div class="mt th-${s.theme}">${s.num ? `<span class="vn">${s.num}</span>` : ''}<div class="tx">${s.html}</div>${s.fin ? '<span class="fin">Finish</span>' : ''}</div></div>`;
+function miniFit(host) {
+  const m = host.querySelector('.mini'); if (!m) return; const t = m.firstElementChild, box = m.parentElement;
+  const w = box.clientWidth, h = box.clientHeight; if (!w || !h) return;
+  const k = Math.min(w / PROJ[0], h / PROJ[1]);   // centred in its box
+  m.style.transform = `translate(${-(w - PROJ[0] * k) / 2}px,${(h - PROJ[1] * k) / 2}px) scale(${k})`;
+  t.style.fontSize = ''; if (!t.textContent.trim()) return;
+  const base = parseFloat(getComputedStyle(t).fontSize), over = () => t.scrollHeight > t.clientHeight + 2 || t.scrollWidth > t.clientWidth + 2;
+  if (SET.fill === false) { let k = 1; while (k > 0.45 && over()) { k -= 0.05; t.style.fontSize = (base * k) + 'px'; } return; }
+  let lo = 0.3, hi = 3;
+  for (let i = 0; i < 12; i++) { const k = (lo + hi) / 2; t.style.fontSize = (base * k) + 'px'; if (over()) hi = k; else lo = k; }
+  t.style.fontSize = (base * Math.min(lo * 0.9, 1.4) * Math.min(1, SET.scale || 1)) + 'px';
 }
 
 // ---------- load ----------
@@ -66,7 +90,7 @@ function renderSlides() {
   el.classList.toggle('list', !!(st.cur && st.cur.kind === 'bible'));   // verses = small lines one under the other
   st.slides.forEach((s, i) => {
     const d = document.createElement('div'); d.className = 'slide th-' + s.theme + (s.end ? ' end' : '');
-    d.innerHTML = `<span class="lab">${s.lab}</span><div class="in">${s.html}</div>` + (s.fin ? '<span class="fin">Finish</span>' : '');
+    d.innerHTML = s.end || s.theme === 'bible' ? `<span class="lab">${s.lab}</span><div class="in">${s.html}</div>` : `<span class="lab">${s.lab}</span><div class="ms">${miniHTML(s)}</div>`;
     d.title = 'ضغطة = جهّزها (ولو الترنيمة معروضة تظهر على طول) · ضغطتين = اعرضها';
     d.onclick = () => pick(i);
     d.ondblclick = () => { setCue(i); play(); };
@@ -76,20 +100,34 @@ function renderSlides() {
 }
 // hymn slides: always 3 columns like the Mac; if they don't all fit, the whole grid shrinks evenly (no scrolling)
 function fitSlides() {
+  // hymn slides = small copies of the projector: 16:9 cards, every ppt line on one line, the text sized to fit the card
   const el = $('slides');
   el.style.gridTemplateColumns = ''; el.style.removeProperty('--sf');
   if (el.classList.contains('list') || !el.children.length || !el.clientHeight) return;
-  el.style.gridTemplateColumns = 'repeat(3,minmax(0,1fr))';
-  let lo = 0.4, hi = 1;
-  el.style.setProperty('--sf', 1);
-  if (el.scrollHeight <= el.clientHeight + 1) return;
-  for (let k = 0; k < 9; k++) {
-    const m = (lo + hi) / 2; el.style.setProperty('--sf', m.toFixed(3));
-    if (el.scrollHeight <= el.clientHeight + 1) lo = m; else hi = m;
-  }
-  el.style.setProperty('--sf', lo.toFixed(3));
+  const cs = getComputedStyle(el), gap = 12, N = el.children.length;
+  const W = el.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+  const Hh = el.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom);
+  let n = 3;   // 3 columns like the Mac; more columns only when they don't all fit
+  const lab = 26 * Math.min(1, ((W - gap * 2) / 3) / 230);
+  while (n < 6) { const w = (W - gap * (n - 1)) / n, rows = Math.ceil(N / n); if (rows * (w * PROJ[1] / PROJ[0] + lab + 6) + gap * (rows - 1) <= Hh) break; n++; }
+  el.style.gridTemplateColumns = `repeat(${n},minmax(0,1fr))`;
+  const w = (W - gap * (n - 1)) / n; el.style.setProperty('--sf', Math.min(1, w / 230).toFixed(3));
+  for (const c of el.children) miniFit(c);
 }
 new ResizeObserver(() => fitSlides()).observe($('slides'));
+['liveScr', 'cueScr'].forEach(id => new ResizeObserver(() => miniFit($(id))).observe($(id)));
+// buttons / tabs: on a small screen (church laptop) the words must never stick out of their box — drop the icon, then shrink the text
+function fitBoxes() {
+  document.querySelectorAll('.tabs button, .top .btn, .ctrl .btn').forEach(b => {
+    b.style.fontSize = ''; b.classList.remove('tight');
+    if (b.scrollWidth <= b.clientWidth + 1) return;
+    b.classList.add('tight');
+    let f = parseFloat(getComputedStyle(b).fontSize);
+    while (f > 9 && b.scrollWidth > b.clientWidth + 1) { f -= 0.5; b.style.fontSize = f + 'px'; }
+  });
+}
+window.addEventListener('resize', () => { clearTimeout(fitBoxes.t); fitBoxes.t = setTimeout(fitBoxes, 120); });
+setTimeout(fitBoxes, 300); if (document.fonts) document.fonts.ready.then(fitBoxes);
 function setCue(i) {
   if (i < 0 || i >= st.slides.length) return;
   st.cue = i; paint($('cueScr'), st.slides[i]); $('cueRef').textContent = st.slides[i].ref; mark();
@@ -156,11 +194,11 @@ const outputReady = () => APP ? outOpen : !!(st.out && !st.out.closed);
 if (APP) {
   document.documentElement.classList.toggle('mac', window.bp.platform === 'darwin');
   window.bp.on('status', s => {
-    outOpen = s.outputOpen;
+    outOpen = s.outputOpen; if (s.size !== undefined) setProj(s.size);
     // the projector screen opens by itself when a projector is connected (Extend); without one this button only opens a test window
     $('outLbl').textContent = s.outputOpen ? (s.projector ? 'شغالة على البروجكتور' : 'شاشة التجربة مفتوحة') : (s.projector ? 'افتح على البروجكتور' : 'تجربة شاشة العرض');
     $('openOut').title = s.projector ? 'شاشة العرض بتفتح على البروجكتور لوحدها' : 'مفيش بروجكتور متوصل — الزرار ده بيفتح شاشة تجربة. لما توصّل البروجكتور و' + EXTEND + ' شاشة العرض هتفتح عليه لوحدها';
-    $('openOut').classList.toggle('primary', !s.outputOpen);
+    $('openOut').classList.toggle('primary', !s.outputOpen); setTimeout(fitBoxes, 0);
   });
   window.bp.on('key', k => onKey({ key: k.key, code: k.code, target: document.body, preventDefault() {} }));
 }
@@ -203,6 +241,7 @@ function applySet() {
   else if (st.out && !st.out.closed) used.forEach(f => ufRegister({ id: f.fam.slice(2), data: f.data }, st.out.document));
   if ($('fillBtn')) { $('fillBtn').textContent = 'ملء الشاشة: ' + (SET.fill !== false ? 'شغال' : 'مقفول'); $('fillBtn').classList.toggle('on', SET.fill !== false); }
   for (const d of [document, st.out && !st.out.closed ? st.out.document : null]) if (d) { d.documentElement.style.setProperty('--f', `"${SET.font}"`); d.documentElement.style.setProperty('--s', SET.scale); }
+  setTimeout(() => { fitSlides(); ['liveScr', 'cueScr'].forEach(id => miniFit($(id))); }, 60);
   $('fontSel').value = SET.font; $('szVal').textContent = Math.round(SET.scale * 100) + '%';
   try { localStorage.setItem('kenesa_set', JSON.stringify(SET)); } catch (e) {}
 }
@@ -263,6 +302,9 @@ function grid(items, wide) {
 
 // any script's digits -> 0-9, and drop invisible direction marks the Arabic keyboard can add
 const latinDigits = s => String(s).replace(/\p{Cf}/gu, '').replace(/\p{Nd}/gu, d => String(d.codePointAt(0) & 0xF));
+// typed on the English keyboard by mistake («hgvf» = «الرب»): each key → its Arabic letter (Arabic PC keyboard)
+const KB_AR = { q: 'ض', w: 'ص', e: 'ث', r: 'ق', t: 'ف', y: 'غ', u: 'ع', i: 'ه', o: 'خ', p: 'ح', '[': 'ج', ']': 'د', a: 'ش', s: 'س', d: 'ي', f: 'ب', g: 'ل', h: 'ا', j: 'ت', k: 'ن', l: 'م', ';': 'ك', "'": 'ط', z: 'ئ', x: 'ء', c: 'ؤ', v: 'ر', b: 'لا', n: 'ى', m: 'ة', ',': 'و', '.': 'ز', '/': 'ظ', '`': 'ذ', H: 'أ', B: 'لآ', Y: 'إ', N: 'آ', T: 'لإ', G: 'لأ' };
+const kbArabic = q => /[a-z]/i.test(q) && !/[\u0600-\u06FF]/.test(q) ? q.replace(/[a-zA-Z\[\];',.\/`]/g, ch => KB_AR[ch] || KB_AR[ch.toLowerCase()] || ch) : '';
 function search() {
   const q = latinDigits($('q').value.trim()); $('results').innerHTML = '';
   if (st.tab === 'today') { crumb([]); showToday(); return; }
@@ -280,13 +322,19 @@ function search() {
       return;
     }
     if (!q) { H.forEach(h => item(h.num, plain(h.title), '', () => loadHymn(h.num))); return; }
-    const seen = new Set(), res = KE.searchHymnText(q, 40);
-    if (!res.length) { empty('مالقيتش ترنيمة فيها الكلام ده'); return; }
-    res.forEach(r => {
-      if (seen.has(r.num)) return; seen.add(r.num);
-      const s = H[r.num - 1].slides[r.i];
-      item(r.num, plain(H[r.num - 1].title), `${verseName(s.label)}: ${plain(s.lines.join(' / ')).slice(0, 70)}`, () => loadHymn(r.num, r.i));
-    });
+    // names first, then any piece of the words, then the looser word-by-word match (same search as Sunday School)
+    const seen = new Set(), qa = kbArabic(q);   // also the Arabic of it, when it was typed on the English keyboard
+    const snip = (num, i) => { const s = H[num - 1].slides[i]; return s ? `${verseName(s.label)}: ${plain(s.lines.join(' / ')).slice(0, 70)}` : ''; };
+    const show = qq => {
+      const tit = KE.searchTitles(qq, 15), frag = KE.searchFragments(qq, 60), res = KE.searchHymnText(qq, 60);
+      tit.filter(r => r.score >= 1).forEach(r => { if (seen.has(r.num)) return; seen.add(r.num); item(r.num, plain(H[r.num - 1].title), '', () => loadHymn(r.num)); });
+      frag.forEach(r => { if (seen.has(r.num)) return; seen.add(r.num); item(r.num, plain(H[r.num - 1].title), snip(r.num, r.i), () => loadHymn(r.num, r.i)); });
+      tit.filter(r => r.score < 1).forEach(r => { if (seen.has(r.num)) return; seen.add(r.num); item(r.num, plain(H[r.num - 1].title), '', () => loadHymn(r.num)); });
+      res.forEach(r => { if (seen.has(r.num) || seen.size >= 60) return; seen.add(r.num); item(r.num, plain(H[r.num - 1].title), snip(r.num, r.i), () => loadHymn(r.num, r.i)); });
+    };
+    if (qa) { show(qa); if (seen.size) { const n = document.createElement('div'); n.className = 'kbnote'; n.textContent = 'الكيبورد كان إنجليزي — دورت على «' + qa + '»'; $('results').prepend(n); } }
+    show(q);
+    if (!seen.size) { empty('مالقيتش ترنيمة فيها الكلام ده<br>جرّب كلمة تانية'); return; }
   } else {
     if (!q) { browseBooks(); return; }
     if (/^\d+$/.test(q) && st.cur && st.cur.kind === 'bible') { empty(`العدد ${q} من ${bookName(st.cur.b)} ${arD(st.cur.c + 1)} — دوس Enter`); return; }
@@ -295,7 +343,8 @@ function search() {
     crumb([{ t: 'كل الأسفار', fn: () => { $('q').value = ''; browseBooks(); } }, { t: 'نتايج البحث' }]);
     const p = KE.parse(q, H, B);
     if (p && p.type === 'verse') { sec('الشاهد'); item('', ref(p.b, p.c, p.v), plain(B[p.b].chapters[p.c][p.v]).slice(0, 90), () => loadChapter(p.b, p.c, p.v)); }
-    const res = KE.searchBible(q, 40);
+    const qa = kbArabic(q); let res = KE.searchBible(q, 40);
+    if (!res.length && qa) { res = KE.searchBible(qa, 40); if (res.length) { const n = document.createElement('div'); n.className = 'kbnote'; n.textContent = 'الكيبورد كان إنجليزي — دورت على «' + qa + '»'; $('results').appendChild(n); } }
     if (res.length) sec('آيات فيها الكلام ده');
     res.forEach(r => item('', ref(r.b, r.c, r.v), plain(B[r.b].chapters[r.c][r.v]).slice(0, 110), () => loadChapter(r.b, r.c, r.v)));
     if (!res.length && !(p && p.type === 'verse')) empty('مالقيتش حاجة<br>جرّب كلمة تانية أو اكتب الشاهد زي: يوحنا 3 16');

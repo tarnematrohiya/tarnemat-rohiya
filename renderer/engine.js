@@ -5,6 +5,7 @@
     return (s || '')
       .replace(/\p{Cf}/gu, '').replace(/\p{Nd}/gu, d => String(d.codePointAt(0) & 0xF))
       .replace(TASHKEEL, '')
+      .toLowerCase()
       .replace(/[إأآٱا]/g, 'ا')
       .replace(/ة/g, 'ه')
       .replace(/ى/g, 'ي')
@@ -34,8 +35,8 @@
   // word match: exact, prefix-tolerant (و/ف/ب/ل/ال), or 1-2 typos
   function stripPre(w) { return w.replace(/^(وال|فال|بال|لل|ال|و|ف|ب|ل)(?=..)/, ''); }
   // sound skeleton: how the word is SAID, not spelled. Drops vowels/long letters and hamza,
-  // merges letters people mix up (ق ك ء / ذ ز ظ / ث س ص / ض د / ط ت / ة ه), doubled letters count once.
-  const SK = { 'ق': 'ك', 'ء': '', 'ذ': 'د', 'ز': 'د', 'ظ': 'د', 'ض': 'د', 'ث': 'س', 'ص': 'س', 'ط': 'ت', 'ا': '', 'و': '', 'ي': '' };
+  // merges letters people mix up (ج خ ح / غ ع / ق ك ء / ذ ز ظ / ث س ص / ض د / ط ت / ة ه), doubled letters count once.
+  const SK = { 'ج': 'ح', 'خ': 'ح', 'غ': 'ع', 'ق': 'ك', 'ء': '', 'ذ': 'د', 'ز': 'د', 'ظ': 'د', 'ض': 'د', 'ث': 'س', 'ص': 'س', 'ط': 'ت', 'ا': '', 'و': '', 'ي': '' };
   const skCache = new Map();
   function skel(w) {
     let r = skCache.get(w); if (r !== undefined) return r;
@@ -48,14 +49,48 @@
     if (skCache.size > 200000) skCache.clear();
     skCache.set(w, out); return out;
   }
+  // skeleton of a word as written (keeps و/ال at the start) – used for piece-of-text search
+  function skelRaw(w) {
+    let out = '';
+    for (let i = 0; i < w.length; i++) {
+      let c = w[i];
+      if (c in SK) c = (i === 0 && (c === 'ا' || c === 'و' || c === 'ي')) ? c : SK[c];
+      if (c && out[out.length - 1] !== c) out += c;
+    }
+    return out;
+  }
+  // keys next to each other on the Arabic keyboard (a slip of the finger = a light mistake)
+  const KROWS = ['ضصثقفغعهخحجد', 'شسيبلاتنمكط', 'ئءؤرىةوزظ'], NBK = {};
+  KROWS.forEach((r, ri) => [...r].forEach((c, i) => {
+    const n = NBK[c] = new Set([r[i - 1], r[i + 1]]);
+    [KROWS[ri - 1], KROWS[ri + 1]].forEach(o => { if (o) [o[i - 1], o[i], o[i + 1]].forEach(x => n.add(x)); });
+    n.delete(undefined);
+  }));
+  // a and b differ by exactly one letter: 'near' (key next to it), 'sub' (another letter), 'del' (one letter missing/extra)
+  function oneOff(a, b) {
+    if (a === b) return null;
+    if (a.length === b.length) {
+      let d = -1; for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) { if (d >= 0) return null; d = i; }
+      return NBK[a[d]] && NBK[a[d]].has(b[d]) ? 'near' : 'sub';
+    }
+    if (Math.abs(a.length - b.length) !== 1) return null;
+    const [s, l] = a.length < b.length ? [a, b] : [b, a];
+    let i = 0; while (i < s.length && s[i] === l[i]) i++;
+    return s.slice(i) === l.slice(i + 1) ? 'del' : null;
+  }
   function wordScore(q, w) {
     if (q === w) return 1;
     const qs = stripPre(q), ws = stripPre(w);
     if (qs === ws) return 0.95;
-    if (qs.length >= 4 && lev(qs, ws, 1) <= 1) return 0.8;
-    if (q.length >= 3) {                                   // sounds the same (نامين / ناميين, قال / كال)
+    if (q.length >= 2) {                                   // sounds the same (نامين / ناميين, قال / كال, ذي / زي, محبة / مخبة, ثلام / سلام)
       const a = skel(q), b = skel(w);
-      if (a === b && (a.length >= 2 || (a.length === 1 && stripPre(q).length <= 3))) return 0.78;
+      if (a === b && (a.length >= 2 || (a.length === 1 && stripPre(q).length <= 3 && stripPre(w).length <= 3))) return 0.82;
+      if (qs.length >= 3 && ws.length >= 3) {               // one letter off: next key on the keyboard counts as a light slip
+        const k = oneOff(qs, ws);
+        if (k === 'near') return 0.85;
+        if (k && qs.length >= 4) return 0.8;
+        if (k) return 0.72;
+      }
       if (a.length >= 4 && lev(a, b, 1) <= 1) return 0.62;
     }
     if (qs.length >= 7 && lev(qs, ws, 2) <= 2) return 0.65;
@@ -93,6 +128,13 @@
     BIBLE.forEach((b, bi) => b.chapters.forEach((ch, ci) => ch.forEach((v, vi) => {
       IDX.verses.push({ b: bi, c: ci, v: vi, words: norm(v).split(' ') });
     })));
+    // fragment index: every slide as plain text, without spaces, and as sound-skeleton (for any piece of any hymn)
+    IDX.frag = [];
+    HYMNS.forEach(h => h.slides.forEach((s, i) => {
+      const ws = norm(s.lines.join(' ')).split(' ').filter(Boolean);
+      IDX.frag.push({ num: h.num, i, n: ' ' + ws.join(' ') + ' ', ns: ws.join(''), sk: ws.map(skelRaw).join('') });
+    }));
+    IDX.titles = HYMNS.map(h => { const n = norm(h.title); return { num: h.num, n, words: n.split(' '), ns: n.replace(/ /g, ''), sk: n.split(' ').map(skelRaw).join('') }; });
     IDX.books = BOOKS.map((names, bi) => ({ bi, names: names.map(norm) }));
     IDX.hv = invert(IDX.hymnSlides); IDX.bv = invert(IDX.verses);
   }
@@ -229,6 +271,74 @@
   function searchHymnText(text, n) {
     return indexed(IDX.hv, IDX.hymnSlides, text, n || 20, 0.35).map(r => ({ num: IDX.hymnSlides[r.d].num, i: IDX.hymnSlides[r.d].i, score: r.score }));
   }
+  // hymn names: whole phrase inside the name first, then fuzzy / sound-alike word match
+  function searchTitles(text, n) {
+    const qn = norm(text), q = qn.split(' ').filter(w => w.length > 1);
+    if (!q.length) return [];
+    const qns = qn.replace(/ /g, ''), qsk = qn.split(' ').map(skelRaw).join('');
+    // rare words count more (محبة matters more than الله / يسوع)
+    const T = IDX.titles, N = T.length;
+    const sc = q.map(w => T.map(t => { let b = 0; for (const x of t.words) { const s = wordScore(w, x); if (s > b) b = s; if (b === 1) break; } return b; }));
+    const wt = sc.map(row => Math.log((N + 1) / (1 + row.filter(v => v >= 0.78).length)) + 0.2);
+    const W = wt.reduce((a, b) => a + b, 0), out = [];
+    T.forEach((t, i) => {
+      let s = 0; for (let k = 0; k < q.length; k++) { const v = sc[k][i]; s += (v >= 0.78 ? 0.97 + (v - 0.78) * 0.13 : v * 0.8) * wt[k]; }
+      s /= W;
+      if (t.n.includes(qn)) s = 1.2 + (t.n.startsWith(qn) ? 0.1 : 0);
+      else if (qns.length >= 4 && Math.abs(t.ns.length - qns.length) <= 2) {   // the whole name with a letter or two off / same sound
+        const k = qns.length >= 9 ? 2 : 1;
+        if (lev(qns, t.ns, k) <= k || (qsk.length >= 3 && qsk === t.sk)) s = Math.max(s, 1.05);
+      }
+      else if (qns.length >= 5 && t.ns.length > qns.length && lev(qns, t.ns.slice(0, qns.length), 1) <= 1) s = Math.max(s, 1.02);   // start of the name, one letter off
+      if (s >= 0.45) out.push({ num: t.num, score: s + (t.words.length <= q.length + 2 ? 0.02 : 0) });
+    });
+    return out.sort((a, b) => b.score - a.score).slice(0, n || 15);
+  }
+  // any piece of any hymn: 1) the exact words (also half a word while typing), 2) the same letters with spaces
+  // missing/extra, 3) the same sound (ث/س/ص, ذ/ز, ح/خ/ج … and missing vowels), 4) one letter wrong / missing
+  function searchFragments(text, n) {
+    const qn = norm(text); if (qn.replace(/ /g, '').length < 2) return [];
+    const qw = qn.split(' ').filter(Boolean), qns = qw.join(''), qsk = qw.map(skelRaw).join('');
+    const best = new Map();
+    const put = (f, sc) => { const o = best.get(f.num); if (!o || sc > o.score) best.set(f.num, { num: f.num, i: f.i, score: sc }); };
+    for (const f of IDX.frag) {
+      if (f.n.includes(' ' + qn + ' ')) put(f, 1.3);
+      else if (f.n.includes(' ' + qn)) put(f, 1.2);
+      else if (f.n.includes(qn)) put(f, 1.1);
+      else if (qns.length >= 4 && f.ns.includes(qns)) put(f, 1.0);
+      else if (qsk.length >= 3 && f.sk.includes(qsk)) put(f, 0.9);
+    }
+    if (qns.length >= 6 && best.size === 0) {                  // one letter off (typo / next key) in the plain letters — only when the exact words found little
+      const h1 = qns.slice(0, qns.length >> 1), h2 = qns.slice(qns.length >> 1);   // with one letter off, one half is still exact
+      for (const f of IDX.frag) {
+        if (!f.ns.includes(h1) && !f.ns.includes(h2)) continue;
+        const o = best.get(f.num); if (o && o.score >= 0.75) continue;
+        if (nearIn(qns, f.ns)) put(f, 0.75);
+      }
+    }
+    if (best.size === 0 && qsk.length >= 5) {                 // one letter off (typo) in the sound skeleton
+      const k1 = qsk.slice(0, qsk.length >> 1), k2 = qsk.slice(qsk.length >> 1);
+      for (const f of IDX.frag) {
+        if (best.has(f.num)) continue;
+        if (!f.sk.includes(k1) && !f.sk.includes(k2)) continue;
+        if (nearIn(qsk, f.sk)) put(f, 0.7);
+      }
+    }
+    return [...best.values()].sort((a, b) => b.score - a.score).slice(0, n || 60);
+  }
+  // is q inside s with at most one letter changed / added / missing?
+  function nearIn(q, s) {
+    const m = q.length;
+    for (let st = 0; st + m - 1 <= s.length; st++) {
+      // quick filter: first or last 2 letters must appear near here
+      if (s[st] !== q[0] && s[st] !== q[1]) continue;
+      for (const len of [m - 1, m, m + 1]) {
+        if (st + len > s.length || len < 2) continue;
+        if (lev(q, s.substr(st, len), 1) <= 1) return true;
+      }
+    }
+    return false;
+  }
   function searchBible(text, n) {
     return indexed(IDX.bv, IDX.verses, text, n || 30, 0.45).map(r => { const v = IDX.verses[r.d]; return { b: v.b, c: v.c, v: v.v, score: r.score }; });
   }
@@ -239,5 +349,5 @@
     for (let i = 0; i < w.length; i++) { const r = readNum(w, i); if (r) { const rest = w.length - (r[1] - i); return rest <= 2 ? { n: r[0], verseWord: w.some(x => /^(ال)?عدد$/.test(x)) } : null; } }
     return null;
   }
-  window.KE = { norm, build, parse, searchHymnText, searchBible, lev, textScore, words, skel, bareNumber, isHymnWord, wordScore };
+  window.KE = { wordScore, norm, build, parse, searchHymnText, searchTitles, searchFragments, searchBible, lev, textScore, words, skel, bareNumber, isHymnWord };
 })();
